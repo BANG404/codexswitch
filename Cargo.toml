@@ -2,7 +2,11 @@
 name = "codexswitch"
 version = "0.1.0"
 edition = "2024"
+description = "Switch between isolated Codex CLI account profiles with CODEX_HOME."
 license = "MIT"
+readme = "README.md"
+categories = ["command-line-utilities", "development-tools"]
+keywords = ["codex", "cli", "profiles", "accounts"]
 
 [dependencies]
 clap = { version = "4.5.40", features = ["derive", "env"] }
