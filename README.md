@@ -122,6 +122,47 @@ Choose a shell or config file explicitly:
 codexswitch install-alias personal --shell zsh --config ~/.zshrc
 ```
 
+## Shell Completions
+
+Generate a completion script for your shell:
+
+```bash
+codexswitch completion bash
+codexswitch completion zsh
+codexswitch completion fish
+codexswitch completion powershell
+```
+
+Install it in your shell's completion directory. For bash:
+
+```bash
+mkdir -p ~/.local/share/bash-completion/completions
+codexswitch completion bash > ~/.local/share/bash-completion/completions/codexswitch
+```
+
+For zsh:
+
+```bash
+mkdir -p ~/.zfunc
+codexswitch completion zsh > ~/.zfunc/_codexswitch
+```
+
+Then make sure `~/.zfunc` is on `fpath` before `compinit` in your `.zshrc`:
+
+```zsh
+fpath=(~/.zfunc $fpath)
+autoload -Uz compinit
+compinit
+```
+
+For fish:
+
+```fish
+codexswitch completion fish > ~/.config/fish/completions/codexswitch.fish
+```
+
+The generated bash, zsh, and fish completions include dynamic profile-name completion for commands that take a profile, such as `path`, `env`, `run`, `login`, `copy-config`, and `install-alias`.
+
 ## Copy Existing Configuration
 
 Create a profile and copy non-account configuration from the default Codex home:
