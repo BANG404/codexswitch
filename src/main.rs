@@ -1,0 +1,659 @@
+use std::env;
+use std::ffi::OsString;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+
+const DEFAULT_CODEX_DIR: &str = ".codex";
+const DEFAULT_SWITCH_DIR: &str = ".codexswitch";
+const PROFILES_DIR: &str = "profiles";
+
+const ACCOUNT_FILES: &[&str] = &[
+    "auth.json",
+    "auth.json.lock",
+    "codex.db",
+    "codex.db-shm",
+    "codex.db-wal",
+    "codex.sqlite",
+    "codex.sqlite-shm",
+    "codex.sqlite-wal",
+    "history.jsonl",
+];
+
+const ACCOUNT_DIRS: &[&str] = &["logs", "sessions"];
+
+#[derive(Debug, Parser)]
+#[command(
+    version,
+    about = "Switch between isolated Codex CLI accounts with CODEX_HOME."
+)]
+struct Cli {
+    /// Directory that stores codexswitch profiles.
+    #[arg(long, global = true, env = "CODEXSWITCH_HOME")]
+    root: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Create a profile directory for a Codex account.
+    Init(InitArgs),
+    /// List profile names and paths.
+    List,
+    /// Print the profile's CODEX_HOME path.
+    Path(ProfileArgs),
+    /// Print a shell command that selects a profile in the current shell.
+    Env(EnvArgs),
+    /// Run a command with CODEX_HOME set to the selected profile.
+    Run(RunArgs),
+    /// Run `codex login` with CODEX_HOME set to the selected profile.
+    Login(ProfileArgs),
+    /// Copy non-account Codex configuration into a profile.
+    CopyConfig(CopyConfigArgs),
+    /// Install a persistent shell shortcut for a profile.
+    InstallAlias(InstallAliasArgs),
+}
+
+#[derive(Debug, Args)]
+struct ProfileArgs {
+    /// Profile name.
+    name: String,
+}
+
+#[derive(Debug, Args)]
+struct InitArgs {
+    /// Profile name.
+    name: String,
+
+    /// Use this exact directory as CODEX_HOME instead of the default profile path.
+    #[arg(long)]
+    path: Option<PathBuf>,
+
+    /// Copy non-account configuration from the current/default Codex home.
+    #[arg(long)]
+    copy_config: bool,
+
+    /// Source Codex home for --copy-config.
+    #[arg(long)]
+    from: Option<PathBuf>,
+
+    /// Overwrite existing copied config files.
+    #[arg(long)]
+    force: bool,
+}
+
+#[derive(Debug, Args)]
+struct EnvArgs {
+    /// Profile name.
+    name: String,
+
+    /// Shell syntax to print.
+    #[arg(long, value_enum, default_value_t = EnvShell::Auto)]
+    shell: EnvShell,
+}
+
+#[derive(Debug, Args)]
+struct RunArgs {
+    /// Profile name.
+    name: String,
+
+    /// Command and arguments to run. Defaults to `codex`.
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    command: Vec<OsString>,
+}
+
+#[derive(Debug, Args)]
+struct CopyConfigArgs {
+    /// Destination profile name.
+    name: String,
+
+    /// Source Codex home. Defaults to CODEX_HOME or ~/.codex.
+    #[arg(long)]
+    from: Option<PathBuf>,
+
+    /// Overwrite existing copied config files.
+    #[arg(long)]
+    force: bool,
+}
+
+#[derive(Debug, Args)]
+struct InstallAliasArgs {
+    /// Profile name.
+    name: String,
+
+    /// Alias/function name to install. Defaults to codex-<profile>.
+    #[arg(long)]
+    alias: Option<String>,
+
+    /// Shell config syntax and default config file to use.
+    #[arg(long, value_enum, default_value_t = EnvShell::Auto)]
+    shell: EnvShell,
+
+    /// Config file to update instead of the shell default.
+    #[arg(long)]
+    config: Option<PathBuf>,
+
+    /// Replace an existing codexswitch-managed alias block.
+    #[arg(long)]
+    force: bool,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum EnvShell {
+    Auto,
+    Bash,
+    Zsh,
+    Fish,
+    PowerShell,
+    Cmd,
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(code) => ExitCode::from(code),
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<u8, String> {
+    let cli = Cli::parse();
+    let root = cli.root.map(Ok).unwrap_or_else(default_switch_home)?;
+    let profiles_root = root.join(PROFILES_DIR);
+
+    match cli.command {
+        Commands::Init(args) => {
+            validate_profile_name(&args.name)?;
+            let profile_home = args
+                .path
+                .unwrap_or_else(|| profile_path(&profiles_root, &args.name));
+            fs::create_dir_all(&profile_home).map_err(|err| {
+                format!(
+                    "failed to create profile directory {}: {err}",
+                    profile_home.display()
+                )
+            })?;
+
+            if args.copy_config {
+                let source = args.from.map(Ok).unwrap_or_else(default_codex_home)?;
+                copy_non_account_config(&source, &profile_home, args.force)?;
+            }
+
+            println!("{} {}", args.name, profile_home.display());
+            Ok(0)
+        }
+        Commands::List => {
+            fs::create_dir_all(&profiles_root).map_err(|err| {
+                format!(
+                    "failed to create profiles directory {}: {err}",
+                    profiles_root.display()
+                )
+            })?;
+            let mut entries = read_profiles(&profiles_root)?;
+            entries.sort_by(|left, right| left.0.cmp(&right.0));
+
+            if entries.is_empty() {
+                println!("no profiles in {}", profiles_root.display());
+            } else {
+                for (name, path) in entries {
+                    println!("{name}\t{}", path.display());
+                }
+            }
+            Ok(0)
+        }
+        Commands::Path(args) => {
+            validate_profile_name(&args.name)?;
+            let path = profile_path(&profiles_root, &args.name);
+            require_profile(&path, &args.name)?;
+            println!("{}", path.display());
+            Ok(0)
+        }
+        Commands::Env(args) => {
+            validate_profile_name(&args.name)?;
+            let path = profile_path(&profiles_root, &args.name);
+            require_profile(&path, &args.name)?;
+            println!("{}", env_command(resolve_shell(args.shell), &path));
+            Ok(0)
+        }
+        Commands::Run(args) => {
+            validate_profile_name(&args.name)?;
+            let path = profile_path(&profiles_root, &args.name);
+            require_profile(&path, &args.name)?;
+            run_with_codex_home(&path, args.command)
+        }
+        Commands::Login(args) => {
+            validate_profile_name(&args.name)?;
+            let path = profile_path(&profiles_root, &args.name);
+            require_profile(&path, &args.name)?;
+            run_with_codex_home(
+                &path,
+                vec![OsString::from("codex"), OsString::from("login")],
+            )
+        }
+        Commands::CopyConfig(args) => {
+            validate_profile_name(&args.name)?;
+            let destination = profile_path(&profiles_root, &args.name);
+            require_profile(&destination, &args.name)?;
+            let source = args.from.map(Ok).unwrap_or_else(default_codex_home)?;
+            copy_non_account_config(&source, &destination, args.force)?;
+            println!(
+                "copied non-account config from {} to {}",
+                source.display(),
+                destination.display()
+            );
+            Ok(0)
+        }
+        Commands::InstallAlias(args) => {
+            validate_profile_name(&args.name)?;
+            let path = profile_path(&profiles_root, &args.name);
+            require_profile(&path, &args.name)?;
+            install_alias(args)
+        }
+    }
+}
+
+fn profile_path(profiles_root: &Path, name: &str) -> PathBuf {
+    profiles_root.join(name)
+}
+
+fn validate_profile_name(name: &str) -> Result<(), String> {
+    let valid = !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
+
+    if valid {
+        Ok(())
+    } else {
+        Err("profile name must contain only letters, numbers, '-' or '_'".to_string())
+    }
+}
+
+fn require_profile(path: &Path, name: &str) -> Result<(), String> {
+    if path.is_dir() {
+        Ok(())
+    } else {
+        Err(format!(
+            "profile '{name}' does not exist; create it with `codexswitch init {name}`"
+        ))
+    }
+}
+
+fn read_profiles(profiles_root: &Path) -> Result<Vec<(String, PathBuf)>, String> {
+    let mut profiles = Vec::new();
+    let entries = fs::read_dir(profiles_root).map_err(|err| {
+        format!(
+            "failed to read profiles directory {}: {err}",
+            profiles_root.display()
+        )
+    })?;
+
+    for entry in entries {
+        let entry = entry.map_err(|err| format!("failed to read profile entry: {err}"))?;
+        let file_type = entry
+            .file_type()
+            .map_err(|err| format!("failed to read profile metadata: {err}"))?;
+        if file_type.is_dir() {
+            profiles.push((
+                entry.file_name().to_string_lossy().into_owned(),
+                entry.path(),
+            ));
+        }
+    }
+
+    Ok(profiles)
+}
+
+fn install_alias(args: InstallAliasArgs) -> Result<u8, String> {
+    let shell = resolve_shell(args.shell);
+    if matches!(shell, EnvShell::Cmd) {
+        return Err(
+            "persistent cmd.exe aliases are not supported; use --shell powershell on Windows"
+                .to_string(),
+        );
+    }
+
+    let alias = args.alias.unwrap_or_else(|| format!("codex-{}", args.name));
+    validate_alias_name(&alias)?;
+
+    let config = args
+        .config
+        .map(Ok)
+        .unwrap_or_else(|| default_shell_config(shell))?;
+    let block = alias_block(shell, &alias, &args.name);
+    upsert_alias_block(&config, &alias, &block, args.force)?;
+
+    println!(
+        "installed {alias} for profile '{}' in {}",
+        args.name,
+        config.display()
+    );
+    println!("{}", reload_hint(shell, &config));
+    Ok(0)
+}
+
+fn validate_alias_name(name: &str) -> Result<(), String> {
+    let valid = !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
+
+    if valid {
+        Ok(())
+    } else {
+        Err("alias name must contain only letters, numbers, '-' or '_'".to_string())
+    }
+}
+
+fn default_shell_config(shell: EnvShell) -> Result<PathBuf, String> {
+    let home = home_dir()
+        .ok_or_else(|| "could not determine home directory; pass --config".to_string())?;
+    match shell {
+        EnvShell::Bash | EnvShell::Auto => Ok(home.join(".bashrc")),
+        EnvShell::Zsh => Ok(home.join(".zshrc")),
+        EnvShell::Fish => Ok(home.join(".config").join("fish").join("config.fish")),
+        EnvShell::PowerShell if cfg!(windows) => Ok(home
+            .join("Documents")
+            .join("PowerShell")
+            .join("Microsoft.PowerShell_profile.ps1")),
+        EnvShell::PowerShell => Ok(home
+            .join(".config")
+            .join("powershell")
+            .join("Microsoft.PowerShell_profile.ps1")),
+        EnvShell::Cmd => Err(
+            "persistent cmd.exe aliases are not supported; use --shell powershell on Windows"
+                .to_string(),
+        ),
+    }
+}
+
+fn alias_block(shell: EnvShell, alias: &str, profile: &str) -> String {
+    let command = format!("codexswitch run {profile}");
+    match shell {
+        EnvShell::Bash | EnvShell::Zsh | EnvShell::Auto => {
+            format!("alias {alias}={}", single_quote(&command))
+        }
+        EnvShell::Fish => format!("alias {alias} {}", single_quote(&command)),
+        EnvShell::PowerShell => format!("function {alias} {{ codexswitch run {profile} @args }}"),
+        EnvShell::Cmd => unreachable!("cmd aliases are rejected before rendering"),
+    }
+}
+
+fn upsert_alias_block(
+    config: &Path,
+    alias: &str,
+    block_body: &str,
+    force: bool,
+) -> Result<(), String> {
+    let start = format!("# >>> codexswitch alias:{alias} >>>");
+    let end = format!("# <<< codexswitch alias:{alias} <<<");
+    let block = format!("{start}\n{block_body}\n{end}\n");
+    let existing = match fs::read_to_string(config) {
+        Ok(content) => content,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(err) => {
+            return Err(format!(
+                "failed to read shell config {}: {err}",
+                config.display()
+            ));
+        }
+    };
+
+    let updated = if let Some(start_at) = existing.find(&start) {
+        if !force {
+            return Err(format!(
+                "{alias} is already managed in {}; rerun with --force to replace it",
+                config.display()
+            ));
+        }
+        let after_start = start_at + start.len();
+        let relative_end = existing[after_start..].find(&end).ok_or_else(|| {
+            format!(
+                "found start marker for {alias} in {} but no end marker",
+                config.display()
+            )
+        })?;
+        let end_at = after_start + relative_end + end.len();
+        let mut next = String::new();
+        next.push_str(&existing[..start_at]);
+        next.push_str(&block);
+        next.push_str(existing[end_at..].trim_start_matches('\n'));
+        next
+    } else {
+        let mut next = existing;
+        if !next.is_empty() && !next.ends_with('\n') {
+            next.push('\n');
+        }
+        if !next.is_empty() {
+            next.push('\n');
+        }
+        next.push_str(&block);
+        next
+    };
+
+    if let Some(parent) = config.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("failed to create directory {}: {err}", parent.display()))?;
+    }
+    fs::write(config, updated)
+        .map_err(|err| format!("failed to write shell config {}: {err}", config.display()))
+}
+
+fn reload_hint(shell: EnvShell, config: &Path) -> String {
+    match shell {
+        EnvShell::Bash | EnvShell::Zsh | EnvShell::Auto => {
+            format!("reload with: source {}", config.display())
+        }
+        EnvShell::Fish => format!("reload with: source {}", config.display()),
+        EnvShell::PowerShell => format!(
+            "reload with: . {}",
+            powershell_quote(&config.to_string_lossy())
+        ),
+        EnvShell::Cmd => unreachable!("cmd aliases are rejected before rendering"),
+    }
+}
+
+fn default_switch_home() -> Result<PathBuf, String> {
+    home_dir()
+        .map(|home| home.join(DEFAULT_SWITCH_DIR))
+        .ok_or_else(|| "could not determine home directory; pass --root".to_string())
+}
+
+fn default_codex_home() -> Result<PathBuf, String> {
+    if let Some(home) = env::var_os("CODEX_HOME") {
+        Ok(PathBuf::from(home))
+    } else {
+        home_dir()
+            .map(|home| home.join(DEFAULT_CODEX_DIR))
+            .ok_or_else(|| "could not determine home directory; pass --from".to_string())
+    }
+}
+
+fn home_dir() -> Option<PathBuf> {
+    env::var_os("HOME")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("USERPROFILE").map(PathBuf::from))
+        .or_else(|| {
+            let drive = env::var_os("HOMEDRIVE")?;
+            let path = env::var_os("HOMEPATH")?;
+            let mut home = PathBuf::from(drive);
+            home.push(path);
+            Some(home)
+        })
+}
+
+fn copy_non_account_config(source: &Path, destination: &Path, force: bool) -> Result<(), String> {
+    if !source.is_dir() {
+        return Err(format!(
+            "source Codex home does not exist: {}",
+            source.display()
+        ));
+    }
+    fs::create_dir_all(destination).map_err(|err| {
+        format!(
+            "failed to create destination Codex home {}: {err}",
+            destination.display()
+        )
+    })?;
+
+    let entries = fs::read_dir(source).map_err(|err| {
+        format!(
+            "failed to read source Codex home {}: {err}",
+            source.display()
+        )
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|err| format!("failed to read source entry: {err}"))?;
+        let name = entry.file_name();
+        let name_lossy = name.to_string_lossy();
+        if is_account_entry(&name_lossy) {
+            continue;
+        }
+
+        let from = entry.path();
+        let to = destination.join(&name);
+        copy_entry(&from, &to, force)?;
+    }
+
+    Ok(())
+}
+
+fn is_account_entry(name: &str) -> bool {
+    ACCOUNT_FILES.contains(&name) || ACCOUNT_DIRS.contains(&name)
+}
+
+fn copy_entry(from: &Path, to: &Path, force: bool) -> Result<(), String> {
+    let metadata = fs::symlink_metadata(from)
+        .map_err(|err| format!("failed to read metadata for {}: {err}", from.display()))?;
+
+    if metadata.file_type().is_symlink() {
+        copy_symlink_target(from, to, force)
+    } else if metadata.is_dir() {
+        copy_dir(from, to, force)
+    } else if metadata.is_file() {
+        copy_file(from, to, force)
+    } else {
+        Ok(())
+    }
+}
+
+fn copy_dir(from: &Path, to: &Path, force: bool) -> Result<(), String> {
+    fs::create_dir_all(to)
+        .map_err(|err| format!("failed to create directory {}: {err}", to.display()))?;
+    let entries = fs::read_dir(from)
+        .map_err(|err| format!("failed to read directory {}: {err}", from.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|err| format!("failed to read directory entry: {err}"))?;
+        copy_entry(&entry.path(), &to.join(entry.file_name()), force)?;
+    }
+    Ok(())
+}
+
+fn copy_file(from: &Path, to: &Path, force: bool) -> Result<(), String> {
+    if to.exists() && !force {
+        return Err(format!(
+            "{} already exists; rerun with --force to overwrite",
+            to.display()
+        ));
+    }
+    if let Some(parent) = to.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("failed to create directory {}: {err}", parent.display()))?;
+    }
+    fs::copy(from, to).map(|_| ()).map_err(|err| {
+        format!(
+            "failed to copy {} to {}: {err}",
+            from.display(),
+            to.display()
+        )
+    })
+}
+
+#[cfg(unix)]
+fn copy_symlink_target(from: &Path, to: &Path, force: bool) -> Result<(), String> {
+    use std::os::unix::fs as unix_fs;
+
+    if to.exists() && !force {
+        return Err(format!(
+            "{} already exists; rerun with --force to overwrite",
+            to.display()
+        ));
+    }
+    if to.exists() {
+        remove_existing(to)
+            .map_err(|err| format!("failed to remove existing {}: {err}", to.display()))?;
+    }
+    let target = fs::read_link(from)
+        .map_err(|err| format!("failed to read symlink {}: {err}", from.display()))?;
+    unix_fs::symlink(target, to)
+        .map_err(|err| format!("failed to create symlink {}: {err}", to.display()))
+}
+
+#[cfg(windows)]
+fn copy_symlink_target(from: &Path, to: &Path, force: bool) -> Result<(), String> {
+    let target = fs::read_link(from)
+        .map_err(|err| format!("failed to read symlink {}: {err}", from.display()))?;
+    let resolved = if target.is_absolute() {
+        target
+    } else {
+        from.parent().unwrap_or_else(|| Path::new("")).join(target)
+    };
+    copy_entry(&resolved, to, force)
+}
+
+fn run_with_codex_home(profile_home: &Path, command: Vec<OsString>) -> Result<u8, String> {
+    let mut parts = command.into_iter();
+    let program = parts.next().unwrap_or_else(|| OsString::from("codex"));
+    let status = Command::new(&program)
+        .args(parts)
+        .env("CODEX_HOME", profile_home)
+        .env("CODEX_SQLITE_HOME", profile_home)
+        .status()
+        .map_err(|err| format!("failed to run {:?}: {err}", program))?;
+
+    Ok(status.code().unwrap_or(1) as u8)
+}
+
+fn resolve_shell(shell: EnvShell) -> EnvShell {
+    match shell {
+        EnvShell::Auto if cfg!(windows) => EnvShell::PowerShell,
+        EnvShell::Auto => EnvShell::Bash,
+        other => other,
+    }
+}
+
+fn env_command(shell: EnvShell, path: &Path) -> String {
+    let value = path.to_string_lossy();
+    match shell {
+        EnvShell::Bash | EnvShell::Zsh | EnvShell::Auto => {
+            format!("export CODEX_HOME={}", single_quote(&value))
+        }
+        EnvShell::Fish => format!("set -gx CODEX_HOME {}", single_quote(&value)),
+        EnvShell::PowerShell => format!("$env:CODEX_HOME = {}", powershell_quote(&value)),
+        EnvShell::Cmd => format!("set CODEX_HOME={value}"),
+    }
+}
+
+fn single_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn powershell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+fn remove_existing(path: &Path) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.is_dir() && !metadata.file_type().is_symlink() {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    }
+}
