@@ -5,7 +5,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
+use clap_complete::{Shell, generate};
 
 const DEFAULT_CODEX_DIR: &str = ".codex";
 const DEFAULT_SWITCH_DIR: &str = ".codexswitch";
@@ -57,6 +58,8 @@ enum Commands {
     CopyConfig(CopyConfigArgs),
     /// Install a persistent shell shortcut for a profile.
     InstallAlias(InstallAliasArgs),
+    /// Generate shell completion script.
+    Completion(CompletionArgs),
 }
 
 #[derive(Debug, Args)]
@@ -143,6 +146,13 @@ struct InstallAliasArgs {
     force: bool,
 }
 
+#[derive(Debug, Args)]
+struct CompletionArgs {
+    /// Shell to generate completions for.
+    #[arg(value_enum)]
+    shell: Shell,
+}
+
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum EnvShell {
     Auto,
@@ -164,6 +174,10 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<u8, String> {
+    if let Some(root) = complete_profiles_root()? {
+        return print_profile_names(&root.join(PROFILES_DIR)).map(|()| 0);
+    }
+
     let cli = Cli::parse();
     let root = cli.root.map(Ok).unwrap_or_else(default_switch_home)?;
     let profiles_root = root.join(PROFILES_DIR);
@@ -256,7 +270,116 @@ fn run() -> Result<u8, String> {
             require_profile(&path, &args.name)?;
             install_alias(args)
         }
+        Commands::Completion(args) => {
+            print_completion(args.shell);
+            Ok(0)
+        }
     }
+}
+
+fn complete_profiles_root() -> Result<Option<PathBuf>, String> {
+    let mut args = env::args_os().skip(1);
+    let mut root = None;
+
+    while let Some(arg) = args.next() {
+        if arg == "__complete-profiles" {
+            return root.map(Ok).unwrap_or_else(default_switch_home).map(Some);
+        }
+
+        if arg == "--root" {
+            let value = args
+                .next()
+                .ok_or_else(|| "--root requires a value".to_string())?;
+            root = Some(PathBuf::from(value));
+        } else if let Some(value) = arg.to_str().and_then(|value| value.strip_prefix("--root=")) {
+            root = Some(PathBuf::from(value));
+        }
+    }
+
+    Ok(None)
+}
+
+fn print_completion(shell: Shell) {
+    let mut command = Cli::command();
+    generate(shell, &mut command, "codexswitch", &mut io::stdout());
+    print_profile_completion_extension(shell);
+}
+
+fn print_profile_completion_extension(shell: Shell) {
+    match shell {
+        Shell::Bash => print!(
+            r#"
+
+_codexswitch_profile_aware() {{
+    local cur="${{COMP_WORDS[COMP_CWORD]}}"
+    local subcommand="${{COMP_WORDS[1]}}"
+
+    case "$subcommand" in
+        path|env|run|login|copy-config|install-alias)
+            if [[ $COMP_CWORD -eq 2 ]]; then
+                COMPREPLY=($(compgen -W "$(codexswitch __complete-profiles 2>/dev/null)" -- "$cur"))
+                return
+            fi
+            ;;
+    esac
+
+    _codexswitch "$@"
+}}
+
+complete -F _codexswitch_profile_aware -o bashdefault -o default codexswitch
+"#
+        ),
+        Shell::Zsh => print!(
+            r#"
+
+_codexswitch_profile_aware() {{
+    local -a profile_commands profiles
+    profile_commands=(path env run login copy-config install-alias)
+
+    if (( CURRENT == 3 )) && [[ " ${{profile_commands[*]}} " == *" ${{words[2]}} "* ]]; then
+        profiles=("${{(@f)$(codexswitch __complete-profiles 2>/dev/null)}}")
+        _describe 'profile' profiles && return
+    fi
+
+    _codexswitch "$@"
+}}
+
+compdef _codexswitch_profile_aware codexswitch
+"#
+        ),
+        Shell::Fish => print!(
+            r#"
+
+function __codexswitch_profiles
+    codexswitch __complete-profiles 2>/dev/null
+end
+
+function __codexswitch_needs_profile
+    set -l tokens (commandline -opc)
+    test (count $tokens) -eq 2; or return 1
+    contains -- $tokens[2] path env run login copy-config install-alias
+end
+
+complete -c codexswitch -n "__codexswitch_needs_profile" -a "(__codexswitch_profiles)" -d "Profile"
+"#
+        ),
+        Shell::Elvish | Shell::PowerShell => {}
+        _ => {}
+    }
+}
+
+fn print_profile_names(profiles_root: &Path) -> Result<(), String> {
+    if !profiles_root.is_dir() {
+        return Ok(());
+    }
+
+    let mut profiles = read_profiles(profiles_root)?;
+    profiles.sort_by(|left, right| left.0.cmp(&right.0));
+    for (name, _) in profiles {
+        println!("{name}");
+    }
+
+    Ok(())
 }
 
 fn profile_path(profiles_root: &Path, name: &str) -> PathBuf {
