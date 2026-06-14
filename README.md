@@ -124,7 +124,23 @@ codexswitch install-alias personal --shell zsh --config ~/.zshrc
 
 ## Shell Completions
 
-Generate a completion script for your shell:
+Install a completion script for your shell:
+
+```bash
+codexswitch install-completion
+```
+
+You can also choose the shell explicitly:
+
+```bash
+codexswitch install-completion bash
+codexswitch install-completion zsh
+codexswitch install-completion fish
+```
+
+Reload your shell using the command printed by `install-completion`, or open a new shell.
+
+You can also print the script instead of installing it:
 
 ```bash
 codexswitch completion bash
@@ -133,32 +149,25 @@ codexswitch completion fish
 codexswitch completion powershell
 ```
 
-Install it in your shell's completion directory. For bash:
+Use `--path` to install to a custom completion file:
 
 ```bash
-mkdir -p ~/.local/share/bash-completion/completions
-codexswitch completion bash > ~/.local/share/bash-completion/completions/codexswitch
+codexswitch install-completion bash --path ~/.local/share/bash-completion/completions/codexswitch
 ```
 
-For zsh:
+Remove an installed completion script:
 
 ```bash
-mkdir -p ~/.zfunc
-codexswitch completion zsh > ~/.zfunc/_codexswitch
+codexswitch uninstall-completion bash
+codexswitch uninstall-completion bash --path ~/.local/share/bash-completion/completions/codexswitch
 ```
 
-Then make sure `~/.zfunc` is on `fpath` before `compinit` in your `.zshrc`:
+For zsh, make sure `~/.zfunc` is on `fpath` before `compinit` in your `.zshrc`:
 
 ```zsh
 fpath=(~/.zfunc $fpath)
 autoload -Uz compinit
 compinit
-```
-
-For fish:
-
-```fish
-codexswitch completion fish > ~/.config/fish/completions/codexswitch.fish
 ```
 
 The generated bash, zsh, and fish completions include dynamic profile-name completion for commands that take a profile, such as `path`, `env`, `run`, `login`, `copy-config`, and `install-alias`.

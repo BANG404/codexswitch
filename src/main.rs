@@ -1,7 +1,7 @@
 use std::env;
 use std::ffi::OsString;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
@@ -60,6 +60,10 @@ enum Commands {
     InstallAlias(InstallAliasArgs),
     /// Generate shell completion script.
     Completion(CompletionArgs),
+    /// Install shell completion script.
+    InstallCompletion(InstallCompletionArgs),
+    /// Remove an installed shell completion script.
+    UninstallCompletion(UninstallCompletionArgs),
 }
 
 #[derive(Debug, Args)]
@@ -151,6 +155,32 @@ struct CompletionArgs {
     /// Shell to generate completions for.
     #[arg(value_enum)]
     shell: Shell,
+}
+
+#[derive(Debug, Args)]
+struct InstallCompletionArgs {
+    /// Shell to install completions for. Defaults to the current shell.
+    #[arg(value_enum)]
+    shell: Option<Shell>,
+
+    /// Completion file to update instead of the shell default.
+    #[arg(long)]
+    path: Option<PathBuf>,
+
+    /// Replace an existing completion file.
+    #[arg(long)]
+    force: bool,
+}
+
+#[derive(Debug, Args)]
+struct UninstallCompletionArgs {
+    /// Shell completion to remove. Defaults to the current shell.
+    #[arg(value_enum)]
+    shell: Option<Shell>,
+
+    /// Completion file to remove instead of the shell default.
+    #[arg(long)]
+    path: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -271,7 +301,15 @@ fn run() -> Result<u8, String> {
             install_alias(args)
         }
         Commands::Completion(args) => {
-            print_completion(args.shell);
+            print_completion(args.shell)?;
+            Ok(0)
+        }
+        Commands::InstallCompletion(args) => {
+            install_completion(args)?;
+            Ok(0)
+        }
+        Commands::UninstallCompletion(args) => {
+            uninstall_completion(args)?;
             Ok(0)
         }
     }
@@ -299,15 +337,22 @@ fn complete_profiles_root() -> Result<Option<PathBuf>, String> {
     Ok(None)
 }
 
-fn print_completion(shell: Shell) {
-    let mut command = Cli::command();
-    generate(shell, &mut command, "codexswitch", &mut io::stdout());
-    print_profile_completion_extension(shell);
+fn print_completion(shell: Shell) -> Result<(), String> {
+    let stdout = io::stdout();
+    let mut stdout = stdout.lock();
+    write_completion(shell, &mut stdout)
 }
 
-fn print_profile_completion_extension(shell: Shell) {
+fn write_completion(shell: Shell, writer: &mut impl Write) -> Result<(), String> {
+    let mut command = Cli::command();
+    generate(shell, &mut command, "codexswitch", writer);
+    write_profile_completion_extension(shell, writer)
+}
+
+fn write_profile_completion_extension(shell: Shell, writer: &mut impl Write) -> Result<(), String> {
     match shell {
-        Shell::Bash => print!(
+        Shell::Bash => write!(
+            writer,
             r#"
 
 _codexswitch_profile_aware() {{
@@ -329,7 +374,8 @@ _codexswitch_profile_aware() {{
 complete -F _codexswitch_profile_aware -o bashdefault -o default codexswitch
 "#
         ),
-        Shell::Zsh => print!(
+        Shell::Zsh => write!(
+            writer,
             r#"
 
 _codexswitch_profile_aware() {{
@@ -347,7 +393,8 @@ _codexswitch_profile_aware() {{
 compdef _codexswitch_profile_aware codexswitch
 "#
         ),
-        Shell::Fish => print!(
+        Shell::Fish => write!(
+            writer,
             r#"
 
 function __codexswitch_profiles
@@ -363,9 +410,10 @@ end
 complete -c codexswitch -n "__codexswitch_needs_profile" -a "(__codexswitch_profiles)" -d "Profile"
 "#
         ),
-        Shell::Elvish | Shell::PowerShell => {}
-        _ => {}
+        Shell::Elvish | Shell::PowerShell => Ok(()),
+        _ => Ok(()),
     }
+    .map_err(|err| format!("failed to write completion script: {err}"))
 }
 
 fn print_profile_names(profiles_root: &Path) -> Result<(), String> {
@@ -380,6 +428,144 @@ fn print_profile_names(profiles_root: &Path) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+fn install_completion(args: InstallCompletionArgs) -> Result<(), String> {
+    let shell = args.shell.map(Ok).unwrap_or_else(detect_completion_shell)?;
+    let path = args
+        .path
+        .map(Ok)
+        .unwrap_or_else(|| default_completion_path(shell))?;
+
+    if path.exists() && !args.force {
+        return Err(format!(
+            "{} already exists; rerun with --force to overwrite",
+            path.display()
+        ));
+    }
+
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("failed to create directory {}: {err}", parent.display()))?;
+    }
+
+    let mut completion = Vec::new();
+    write_completion(shell, &mut completion)?;
+    fs::write(&path, completion)
+        .map_err(|err| format!("failed to write completion file {}: {err}", path.display()))?;
+
+    println!("installed {shell} completion in {}", path.display());
+    println!("{}", completion_reload_hint(shell));
+    Ok(())
+}
+
+fn uninstall_completion(args: UninstallCompletionArgs) -> Result<(), String> {
+    let shell = args.shell.map(Ok).unwrap_or_else(detect_completion_shell)?;
+    let path = args
+        .path
+        .map(Ok)
+        .unwrap_or_else(|| default_completion_path(shell))?;
+
+    match fs::remove_file(&path) {
+        Ok(()) => {
+            println!("removed {shell} completion from {}", path.display());
+            println!("{}", completion_reload_hint(shell));
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Err(format!(
+            "completion file does not exist: {}",
+            path.display()
+        )),
+        Err(err) => Err(format!(
+            "failed to remove completion file {}: {err}",
+            path.display()
+        )),
+    }
+}
+
+fn detect_completion_shell() -> Result<Shell, String> {
+    if cfg!(windows) {
+        return Ok(Shell::PowerShell);
+    }
+
+    let shell = env::var_os("SHELL").ok_or_else(|| {
+        "could not determine current shell; pass bash, zsh, fish, powershell, or elvish".to_string()
+    })?;
+    let shell_name = Path::new(&shell)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            format!(
+                "could not determine shell from SHELL={}; pass bash, zsh, fish, powershell, or elvish",
+                shell.to_string_lossy()
+            )
+        })?;
+
+    parse_completion_shell_name(shell_name).ok_or_else(|| {
+        format!(
+            "unsupported shell detected from SHELL={}; pass bash, zsh, fish, powershell, or elvish",
+            shell.to_string_lossy()
+        )
+    })
+}
+
+fn parse_completion_shell_name(name: &str) -> Option<Shell> {
+    match name.to_ascii_lowercase().as_str() {
+        "bash" => Some(Shell::Bash),
+        "zsh" => Some(Shell::Zsh),
+        "fish" => Some(Shell::Fish),
+        "pwsh" | "powershell" | "powershell.exe" | "pwsh.exe" => Some(Shell::PowerShell),
+        "elvish" => Some(Shell::Elvish),
+        _ => None,
+    }
+}
+
+fn default_completion_path(shell: Shell) -> Result<PathBuf, String> {
+    let home =
+        home_dir().ok_or_else(|| "could not determine home directory; pass --path".to_string())?;
+    match shell {
+        Shell::Bash => Ok(home
+            .join(".local")
+            .join("share")
+            .join("bash-completion")
+            .join("completions")
+            .join("codexswitch")),
+        Shell::Zsh => Ok(home.join(".zfunc").join("_codexswitch")),
+        Shell::Fish => Ok(home
+            .join(".config")
+            .join("fish")
+            .join("completions")
+            .join("codexswitch.fish")),
+        Shell::PowerShell if cfg!(windows) => Ok(home
+            .join("Documents")
+            .join("PowerShell")
+            .join("codexswitch-completion.ps1")),
+        Shell::PowerShell => Ok(home
+            .join(".config")
+            .join("powershell")
+            .join("codexswitch-completion.ps1")),
+        Shell::Elvish => Ok(home
+            .join(".config")
+            .join("elvish")
+            .join("lib")
+            .join("codexswitch-completion.elv")),
+        _ => Err(format!("unsupported shell for installation: {shell}")),
+    }
+}
+
+fn completion_reload_hint(shell: Shell) -> String {
+    match shell {
+        Shell::Bash => "reload with: exec bash, or open a new shell".to_string(),
+        Shell::Zsh => {
+            "add `fpath=(~/.zfunc $fpath)` before `compinit`, then reload zsh".to_string()
+        }
+        Shell::Fish => "reload with: exec fish, or open a new shell".to_string(),
+        Shell::PowerShell => {
+            "source the generated script from your PowerShell profile, then reload".to_string()
+        }
+        Shell::Elvish => "source the generated script from your Elvish rc, then reload".to_string(),
+        _ => "open a new shell".to_string(),
+    }
 }
 
 fn profile_path(profiles_root: &Path, name: &str) -> PathBuf {
@@ -458,6 +644,7 @@ fn install_alias(args: InstallAliasArgs) -> Result<u8, String> {
         args.name,
         config.display()
     );
+    println!("alias command:\n{block}");
     println!("{}", reload_hint(shell, &config));
     Ok(0)
 }
@@ -778,5 +965,30 @@ fn remove_existing(path: &Path) -> io::Result<()> {
         fs::remove_dir_all(path)
     } else {
         fs::remove_file(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_completion_shell_name_supports_common_shell_names() {
+        assert_eq!(parse_completion_shell_name("bash"), Some(Shell::Bash));
+        assert_eq!(parse_completion_shell_name("zsh"), Some(Shell::Zsh));
+        assert_eq!(parse_completion_shell_name("fish"), Some(Shell::Fish));
+        assert_eq!(parse_completion_shell_name("pwsh"), Some(Shell::PowerShell));
+        assert_eq!(
+            parse_completion_shell_name("powershell.exe"),
+            Some(Shell::PowerShell)
+        );
+        assert_eq!(parse_completion_shell_name("elvish"), Some(Shell::Elvish));
+    }
+
+    #[test]
+    fn parse_completion_shell_name_rejects_unknown_shells() {
+        assert_eq!(parse_completion_shell_name("sh"), None);
+        assert_eq!(parse_completion_shell_name("nu"), None);
+        assert_eq!(parse_completion_shell_name(""), None);
     }
 }
