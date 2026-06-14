@@ -1,6 +1,6 @@
 [package]
 name = "codexswitch"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 description = "Switch between isolated Codex CLI account profiles with CODEX_HOME."
 license = "MIT"
