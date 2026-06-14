@@ -58,6 +58,8 @@ enum Commands {
     CopyConfig(CopyConfigArgs),
     /// Install a persistent shell shortcut for a profile.
     InstallAlias(InstallAliasArgs),
+    /// Remove a codexswitch-managed persistent shell shortcut.
+    UninstallAlias(UninstallAliasArgs),
     /// Generate shell completion script.
     Completion(CompletionArgs),
     /// Install shell completion script.
@@ -148,6 +150,24 @@ struct InstallAliasArgs {
     /// Replace an existing codexswitch-managed alias block.
     #[arg(long)]
     force: bool,
+}
+
+#[derive(Debug, Args)]
+struct UninstallAliasArgs {
+    /// Profile name used to derive the default alias name.
+    name: String,
+
+    /// Alias/function name to remove. Defaults to codex-<profile>.
+    #[arg(long)]
+    alias: Option<String>,
+
+    /// Shell config syntax and default config file to use.
+    #[arg(long, value_enum, default_value_t = EnvShell::Auto)]
+    shell: EnvShell,
+
+    /// Config file to update instead of the shell default.
+    #[arg(long)]
+    config: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -300,6 +320,10 @@ fn run() -> Result<u8, String> {
             require_profile(&path, &args.name)?;
             install_alias(args)
         }
+        Commands::UninstallAlias(args) => {
+            validate_profile_name(&args.name)?;
+            uninstall_alias(args)
+        }
         Commands::Completion(args) => {
             print_completion(args.shell)?;
             Ok(0)
@@ -360,7 +384,7 @@ _codexswitch_profile_aware() {{
     local subcommand="${{COMP_WORDS[1]}}"
 
     case "$subcommand" in
-        path|env|run|login|copy-config|install-alias)
+        path|env|run|login|copy-config|install-alias|uninstall-alias)
             if [[ $COMP_CWORD -eq 2 ]]; then
                 COMPREPLY=($(compgen -W "$(codexswitch __complete-profiles 2>/dev/null)" -- "$cur"))
                 return
@@ -380,7 +404,7 @@ complete -F _codexswitch_profile_aware -o bashdefault -o default codexswitch
 
 _codexswitch_profile_aware() {{
     local -a profile_commands profiles
-    profile_commands=(path env run login copy-config install-alias)
+    profile_commands=(path env run login copy-config install-alias uninstall-alias)
 
     if (( CURRENT == 3 )) && [[ " ${{profile_commands[*]}} " == *" ${{words[2]}} "* ]]; then
         profiles=("${{(@f)$(codexswitch __complete-profiles 2>/dev/null)}}")
@@ -404,7 +428,7 @@ end
 function __codexswitch_needs_profile
     set -l tokens (commandline -opc)
     test (count $tokens) -eq 2; or return 1
-    contains -- $tokens[2] path env run login copy-config install-alias
+    contains -- $tokens[2] path env run login copy-config install-alias uninstall-alias
 end
 
 complete -c codexswitch -n "__codexswitch_needs_profile" -a "(__codexswitch_profiles)" -d "Profile"
@@ -649,6 +673,29 @@ fn install_alias(args: InstallAliasArgs) -> Result<u8, String> {
     Ok(0)
 }
 
+fn uninstall_alias(args: UninstallAliasArgs) -> Result<u8, String> {
+    let shell = resolve_shell(args.shell);
+    if matches!(shell, EnvShell::Cmd) {
+        return Err(
+            "persistent cmd.exe aliases are not supported; use --shell powershell on Windows"
+                .to_string(),
+        );
+    }
+
+    let alias = args.alias.unwrap_or_else(|| format!("codex-{}", args.name));
+    validate_alias_name(&alias)?;
+
+    let config = args
+        .config
+        .map(Ok)
+        .unwrap_or_else(|| default_shell_config(shell))?;
+    remove_alias_block(&config, &alias)?;
+
+    println!("removed {alias} from {}", config.display());
+    println!("{}", reload_hint(shell, &config));
+    Ok(0)
+}
+
 fn validate_alias_name(name: &str) -> Result<(), String> {
     let valid = !name.is_empty()
         && name
@@ -660,6 +707,13 @@ fn validate_alias_name(name: &str) -> Result<(), String> {
     } else {
         Err("alias name must contain only letters, numbers, '-' or '_'".to_string())
     }
+}
+
+fn alias_markers(alias: &str) -> (String, String) {
+    (
+        format!("# >>> codexswitch alias:{alias} >>>"),
+        format!("# <<< codexswitch alias:{alias} <<<"),
+    )
 }
 
 fn default_shell_config(shell: EnvShell) -> Result<PathBuf, String> {
@@ -702,8 +756,7 @@ fn upsert_alias_block(
     block_body: &str,
     force: bool,
 ) -> Result<(), String> {
-    let start = format!("# >>> codexswitch alias:{alias} >>>");
-    let end = format!("# <<< codexswitch alias:{alias} <<<");
+    let (start, end) = alias_markers(alias);
     let block = format!("{start}\n{block_body}\n{end}\n");
     let existing = match fs::read_to_string(config) {
         Ok(content) => content,
@@ -754,6 +807,38 @@ fn upsert_alias_block(
     }
     fs::write(config, updated)
         .map_err(|err| format!("failed to write shell config {}: {err}", config.display()))
+}
+
+fn remove_alias_block(config: &Path, alias: &str) -> Result<(), String> {
+    let (start, end) = alias_markers(alias);
+    let existing = fs::read_to_string(config)
+        .map_err(|err| format!("failed to read shell config {}: {err}", config.display()))?;
+    let updated = remove_marked_block(&existing, &start, &end).ok_or_else(|| {
+        format!(
+            "{alias} is not managed by codexswitch in {}",
+            config.display()
+        )
+    })?;
+    fs::write(config, updated)
+        .map_err(|err| format!("failed to write shell config {}: {err}", config.display()))
+}
+
+fn remove_marked_block(existing: &str, start: &str, end: &str) -> Option<String> {
+    let start_at = existing.find(start)?;
+    let after_start = start_at + start.len();
+    let relative_end = existing[after_start..].find(end)?;
+    let mut end_at = after_start + relative_end + end.len();
+
+    if existing[end_at..].starts_with("\r\n") {
+        end_at += 2;
+    } else if existing[end_at..].starts_with('\n') {
+        end_at += 1;
+    }
+
+    let mut next = String::new();
+    next.push_str(&existing[..start_at]);
+    next.push_str(existing[end_at..].trim_start_matches('\n'));
+    Some(next)
 }
 
 fn reload_hint(shell: EnvShell, config: &Path) -> String {
@@ -990,5 +1075,43 @@ mod tests {
         assert_eq!(parse_completion_shell_name("sh"), None);
         assert_eq!(parse_completion_shell_name("nu"), None);
         assert_eq!(parse_completion_shell_name(""), None);
+    }
+
+    #[test]
+    fn remove_marked_block_removes_only_managed_alias_block() {
+        let existing = "\
+before
+# >>> codexswitch alias:codex-work >>>
+alias codex-work='codexswitch run work'
+# <<< codexswitch alias:codex-work <<<
+after
+";
+
+        let updated = remove_marked_block(
+            existing,
+            "# >>> codexswitch alias:codex-work >>>",
+            "# <<< codexswitch alias:codex-work <<<",
+        );
+
+        assert_eq!(updated.as_deref(), Some("before\nafter\n"));
+    }
+
+    #[test]
+    fn remove_marked_block_returns_none_without_matching_markers() {
+        let updated = remove_marked_block(
+            "alias codex-work='codexswitch run work'\n",
+            "# >>> codexswitch alias:codex-work >>>",
+            "# <<< codexswitch alias:codex-work <<<",
+        );
+
+        assert_eq!(updated, None);
+    }
+
+    #[test]
+    fn alias_block_renders_shell_command_for_bash() {
+        assert_eq!(
+            alias_block(EnvShell::Bash, "codex-work", "work"),
+            "alias codex-work='codexswitch run work'"
+        );
     }
 }

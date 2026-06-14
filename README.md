@@ -122,6 +122,14 @@ Choose a shell or config file explicitly:
 codexswitch install-alias personal --shell zsh --config ~/.zshrc
 ```
 
+Remove a codexswitch-managed alias:
+
+```bash
+codexswitch uninstall-alias personal
+codexswitch uninstall-alias personal --alias cx-personal
+codexswitch uninstall-alias personal --shell zsh --config ~/.zshrc
+```
+
 ## Shell Completions
 
 Install a completion script for your shell:
